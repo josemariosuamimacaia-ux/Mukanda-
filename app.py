@@ -3,26 +3,106 @@ from datetime import datetime, date
 from urllib.parse import urlparse, urlencode, urlunparse, parse_qsl
 from functools import wraps
 
-from flask import Flask, render_template, request, redirect, url_for, session, flash, abort
+from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, Response
 from flask_sqlalchemy import SQLAlchemy
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFProtect, CSRFError
+from jinja2 import DictLoader
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import func, text as sql_text
 
-# Resolve templates/static both when files are at repository root and when the
-# project folder was uploaded as a nested directory in GitHub.
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-TEMPLATE_CANDIDATES = [
-    os.path.join(BASE_DIR, 'templates'),
-    os.path.join(BASE_DIR, 'mukanda_portal_parceiros', 'templates'),
-]
-STATIC_CANDIDATES = [
-    os.path.join(BASE_DIR, 'static'),
-    os.path.join(BASE_DIR, 'mukanda_portal_parceiros', 'static'),
-]
-TEMPLATE_DIR = next((p for p in TEMPLATE_CANDIDATES if os.path.isdir(p)), TEMPLATE_CANDIDATES[0])
-STATIC_DIR = next((p for p in STATIC_CANDIDATES if os.path.isdir(p)), STATIC_CANDIDATES[0])
-app = Flask(__name__, template_folder=TEMPLATE_DIR, static_folder=STATIC_DIR)
+# Páginas e estilo ficam dentro deste ficheiro: não são precisas pastas no GitHub.
+TEMPLATES = {
+    'base.html': r"""<!doctype html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#151515">
+  <title>{% block title %}Mukanda · Parceiros{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('home') }}"><span class="brand-mark">M</span><span>MUKANDA</span></a>
+    <nav>
+      {% if current_partner %}<a href="{{ url_for('dashboard') }}">Meu painel</a><a href="{{ url_for('logout') }}">Sair</a>
+      {% elif session.get('owner_ok') %}<a href="{{ url_for('owner_dashboard') }}">Administração</a><a href="{{ url_for('owner_logout') }}">Sair</a>
+      {% else %}<a href="{{ url_for('login') }}">Entrar</a><a class="nav-cta" href="{{ url_for('register') }}">Criar conta</a>{% endif %}
+    </nav>
+    <a class="maintenance" href="{{ url_for('owner_login') }}" title="Área reservada de manutenção">Manutenção</a>
+  </header>
+  <main class="container">
+    {% with messages = get_flashed_messages(with_categories=true) %}{% if messages %}<div class="messages">{% for category, message in messages %}<div class="alert {{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+  <footer>© {{ year }} Mukanda · Portal de parceiros</footer>
+</body></html>
+""",
+    'dashboard.html': r"""{% extends 'base.html' %}{% block title %}Meu painel · Mukanda{% endblock %}{% block content %}
+<div class="page-head"><div><div class="eyebrow">PAINEL DO PARCEIRO</div><h1>Olá, {{ p.name }}.</h1><p class="muted">{{ p.company or 'Parceiro Mukanda' }} · Conta ativa</p></div><span class="status-pill">Aprovada</span></div>
+<section class="stats-grid"><article class="stat"><span>Cliques no link</span><strong>{{ stats.clicks }}</strong><small>Acessos registados pelo portal</small></article><article class="stat"><span>Clientes confirmados</span><strong>{{ stats.clients }}</strong><small>{{ stats.month_clients }} neste mês</small></article><article class="stat"><span>Comissões acumuladas</span><strong>{{ '{:,.0f}'.format(stats.earned).replace(',', ' ') }} <small>Kz</small></strong><small>15% dos valores confirmados</small></article><article class="stat"><span>Já recebido</span><strong>{{ '{:,.0f}'.format(stats.paid).replace(',', ' ') }} <small>Kz</small></strong><small>Levantamentos pagos</small></article><article class="stat highlight"><span>Saldo disponível</span><strong>{{ '{:,.0f}'.format(stats.balance).replace(',', ' ') }} <small>Kz</small></strong><small>Após pedidos pendentes</small></article></section>
+<section class="panel progress-panel"><div class="split"><div><div class="eyebrow">META DE LEVANTAMENTO</div><h2>{{ stats.clients }} <span>/ 20 clientes</span></h2></div><span class="progress-percent">{{ [100, (stats.clients * 5)]|min }}%</span></div><div class="progress"><span style="width:{{ [100, stats.clients * 5]|min }}%"></span></div><p class="muted">A meta é acumulada. Os clientes confirmados de meses anteriores continuam a contar.</p>
+<form method="post" action="{{ url_for('request_payout') }}">{{ csrf_token() }}<button class="button primary" {% if not stats.can_withdraw %}disabled{% endif %}>Solicitar levantamento do saldo</button>{% if not stats.can_withdraw %}<small class="muted inline-note">Disponível ao atingir 20 clientes confirmados e saldo positivo.</small>{% endif %}</form></section>
+<section class="panel link-panel"><div><div class="eyebrow">O TEU LINK DE PUBLICIDADE</div><h2>Partilha o teu link</h2><p class="muted">Os clientes que chegarem através deste endereço ficam associados à tua referência, desde que o Mukanda principal preserve o parâmetro de origem.</p></div><div class="copyline"><input readonly value="{{ referral_url }}" id="refLink"><button class="button dark" type="button" onclick="navigator.clipboard.writeText(document.getElementById('refLink').value).then(()=>this.textContent='Copiado!').catch(()=>document.getElementById('refLink').select())">Copiar link</button></div></section>
+<section class="panel"><div class="section-head"><div><div class="eyebrow">ATIVIDADE</div><h2>Clientes confirmados</h2></div><span class="count">{{ clients|length }} registos recentes</span></div><div class="table-scroll"><table><thead><tr><th>Cliente</th><th>Referência</th><th>Data</th><th>Comissão</th></tr></thead><tbody>{% for c in clients %}<tr><td>{{ c.client_name }}</td><td>{{ c.reference }}</td><td>{{ c.confirmed_at.strftime('%d/%m/%Y') }}</td><td class="money">{{ '{:,.0f}'.format(c.commission).replace(',', ' ') }} Kz</td></tr>{% else %}<tr><td colspan="4" class="empty">Ainda não existem clientes confirmados na tua conta.</td></tr>{% endfor %}</tbody></table></div></section>
+<section class="panel"><div class="section-head"><div><div class="eyebrow">LEVANTAMENTOS</div><h2>Histórico de pedidos</h2></div></div><div class="table-scroll"><table><thead><tr><th>Pedido</th><th>Estado</th><th>Valor</th></tr></thead><tbody>{% for x in payouts %}<tr><td>{{ x.requested_at.strftime('%d/%m/%Y') }}</td><td><span class="tag {{ x.status }}">{{ {'requested':'Em análise','paid':'Pago','rejected':'Rejeitado'}.get(x.status,x.status) }}</span></td><td class="money">{{ '{:,.0f}'.format(x.amount).replace(',', ' ') }} Kz</td></tr>{% else %}<tr><td colspan="3" class="empty">Ainda não fizeste pedidos de levantamento.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}
+""",
+    'error.html': r"""{% extends 'base.html' %}{% block content %}<section class="form-wrap"><div class="eyebrow">ERRO 404</div><h1>Não encontrámos esta página.</h1><p class="muted">{{ message }}</p><a class="button primary" href="{{ url_for('home') }}">Voltar ao início</a></section>{% endblock %}
+""",
+    'home.html': r"""{% extends 'base.html' %}{% block title %}Mukanda · Portal de parceiros{% endblock %}{% block content %}
+<section class="hero">
+  <div class="eyebrow">PROGRAMA DE PARCEIROS</div>
+  <h1>Partilhe o Mukanda.<br><em>Acumule ganhos.</em></h1>
+  <p>Divulgue o Mukanda através do seu link individual, acompanhe os clientes confirmados e consulte as suas comissões num só lugar.</p>
+  <div class="hero-actions"><a class="button primary" href="{{ url_for('register') }}">Quero participar</a><a class="button ghost" href="{{ url_for('login') }}">Já tenho conta</a></div>
+  <div class="hero-note"><span class="dot"></span> Contas sujeitas a aprovação do Mukanda</div>
+</section>
+<section class="feature-grid">
+  <article class="feature"><span class="feature-icon">↗</span><h3>Link individual</h3><p>Receba um endereço próprio para divulgar o Mukanda.</p></article>
+  <article class="feature"><span class="feature-icon">▤</span><h3>Painel pessoal</h3><p>Consulte os clientes e as comissões associadas à sua conta.</p></article>
+  <article class="feature"><span class="feature-icon">Kz</span><h3>Ganhos acumulados</h3><p>A meta continua de mês para mês. Os resultados não desaparecem no fim do mês.</p></article>
+</section>
+<div class="notice"><strong>Como funciona:</strong> solicita uma conta, aguarda aprovação e recebe um código privado de acesso. O nome da conta não é suficiente para entrar.</div>
+{% endblock %}
+""",
+    'login.html': r"""{% extends 'base.html' %}{% block title %}Entrar · Mukanda{% endblock %}{% block content %}
+<section class="form-wrap"><div class="eyebrow">ÁREA DO PARCEIRO</div><h1>Bem-vindo de volta.</h1><p class="muted">Entra com o nome da tua conta e o código privado que recebeste após a aprovação.</p>
+<form method="post" class="panel form-panel">{{ csrf_token() }}<label>Nome da conta<input name="name" maxlength="80" required autocomplete="username"></label><label>Código privado<input name="access_code" required autocomplete="current-password" type="password"></label><button class="button primary full">Entrar no painel</button></form><p class="form-foot">Ainda não tens conta? <a href="{{ url_for('register') }}">Solicitar acesso</a></p></section>
+{% endblock %}
+""",
+    'owner_dashboard.html': r"""{% extends 'base.html' %}{% block title %}Manutenção · Mukanda{% endblock %}{% block content %}
+<div class="page-head"><div><div class="eyebrow">ADMINISTRAÇÃO PRIVADA</div><h1>Painel do proprietário</h1><p class="muted">Gestão de parceiros, clientes, comissões e levantamentos.</p></div><span class="status-pill dark-pill">Dono</span></div>
+{% set creds = session.pop('new_partner_credentials', None) %}{% if creds %}<div class="credential-box"><strong>Credenciais novas — entrega ao parceiro com segurança</strong><p>Conta: <b>{{ creds.name }}</b> · Link de referência: <code>{{ creds.slug }}</code></p><p>Código privado: <code class="secret-code">{{ creds.code }}</code></p><small>Este código só é apresentado agora. Copia-o antes de sair desta página.</small></div>{% endif %}
+<section class="stats-grid"><article class="stat"><span>Parceiros ativos</span><strong>{{ partners|length }}</strong></article><article class="stat"><span>Pedidos pendentes</span><strong>{{ requests|length }}</strong></article><article class="stat"><span>Vendas registadas</span><strong>{{ '{:,.0f}'.format(total_sales).replace(',', ' ') }} <small>Kz</small></strong></article><article class="stat highlight"><span>Comissões calculadas</span><strong>{{ '{:,.0f}'.format(total_commissions).replace(',', ' ') }} <small>Kz</small></strong></article></section>
+<section class="panel"><div class="eyebrow">INTEGRAÇÃO DO LINK</div><h2>Endereço do Mukanda principal</h2><p class="muted">Coloca aqui o endereço atual do gerador de CVs. Os links dos parceiros acrescentam automaticamente o parâmetro <code>?parceiro=slug</code>.</p><form method="post" action="{{ url_for('set_main_url') }}" class="inline-form">{{ csrf_token() }}<input name="mukanda_url" type="url" placeholder="https://mukanda.onrender.com" value="{{ main_url }}"><button class="button dark">Guardar endereço</button></form></section>
+<section class="panel"><div class="section-head"><div><div class="eyebrow">NOVAS SOLICITAÇÕES</div><h2>Contas para aprovar</h2></div><span class="count">{{ requests|length }} pendentes</span></div><div class="table-scroll"><table><thead><tr><th>Nome</th><th>Empresa</th><th>Pedido</th><th>Ação</th></tr></thead><tbody>{% for r in requests %}<tr><td>{{ r.name }}</td><td>{{ r.company or '—' }}</td><td>{{ r.created_at.strftime('%d/%m/%Y') }}</td><td class="actions"><form method="post" action="{{ url_for('approve_request', req_id=r.id) }}">{{ csrf_token() }}<button class="mini-button approve">Aprovar</button></form><form method="post" action="{{ url_for('reject_request', req_id=r.id) }}">{{ csrf_token() }}<button class="mini-button reject">Rejeitar</button></form></td></tr>{% else %}<tr><td colspan="4" class="empty">Não há pedidos pendentes.</td></tr>{% endfor %}</tbody></table></div></section>
+<section class="panel"><div class="eyebrow">LIGAÇÃO AO REGISTO ATUAL DO MUKANDA</div><h2>Parceiros autorizados</h2><p class="muted">O código atual do registo de pagamentos mantém uma lista de parceiros aprovados. Copia esta lista e atualiza a função <code>definirParceirosAprovados</code> no Apps Script do Mukanda sempre que aprovares novos parceiros, até concluirmos a sincronização automática.</p><div class="copyline"><input readonly id="approvedSlugs" value="{{ approved_slugs }}"><button class="button dark" type="button" onclick="navigator.clipboard.writeText(document.getElementById('approvedSlugs').value).then(()=>this.textContent='Copiado!').catch(()=>document.getElementById('approvedSlugs').select())">Copiar lista</button></div></section>
+<section class="panel"><div class="eyebrow">ADICIONAR MANUALMENTE</div><h2>Criar conta de parceiro</h2><form method="post" action="{{ url_for('create_partner') }}" class="form-grid">{{ csrf_token() }}<label>Nome da conta<input name="name" required maxlength="80"></label><label>Empresa <span class="optional">(opcional)</span><input name="company" maxlength="120"></label><div class="form-end"><button class="button primary">Criar parceiro</button></div></form></section>
+<section class="panel"><div class="eyebrow">REGISTO DE CLIENTES</div><h2>Adicionar cliente confirmado</h2><p class="muted">Usa uma referência única por cliente/pagamento. Só regista aqui clientes cujo pagamento já foi confirmado.</p><form method="post" action="{{ url_for('add_client') }}" class="form-grid">{{ csrf_token() }}<label>Parceiro<select name="partner_id" required><option value="">Selecionar parceiro</option>{% for p in partners if p.status == 'approved' %}<option value="{{ p.id }}">{{ p.name }} · {{ p.slug }}</option>{% endfor %}</select></label><label>Nome do cliente<input name="client_name" required maxlength="120"></label><label>Referência única<input name="reference" required maxlength="100" placeholder="Ex.: MK-2026-0001"></label><label>Valor pago (Kz)<input name="amount" type="number" min="0" step="1" required></label><div class="form-end"><button class="button primary">Registar cliente e comissão</button></div></form></section>
+<section class="panel"><div class="section-head"><div><div class="eyebrow">PARCEIROS</div><h2>Contas existentes</h2></div><span class="count">{{ partners|length }} contas</span></div><div class="table-scroll"><table><thead><tr><th>Parceiro</th><th>Link / slug</th><th>Clientes</th><th>Comissão</th><th>Acesso</th></tr></thead><tbody>{% for p in partners %}<tr><td><b>{{ p.name }}</b><small class="subline">{{ p.company or 'Sem empresa' }}</small></td><td><code>{{ p.slug }}</code></td><td>{{ p.clients|selectattr('status','equalto','confirmed')|list|length }}</td><td class="money">{{ '{:,.0f}'.format(p.clients|selectattr('status','equalto','confirmed')|sum(attribute='commission')).replace(',', ' ') }} Kz</td><td><form method="post" action="{{ url_for('reset_partner_code', partner_id=p.id) }}">{{ csrf_token() }}<button class="mini-button">Gerar novo código</button></form></td></tr>{% else %}<tr><td colspan="5" class="empty">Ainda não existem parceiros.</td></tr>{% endfor %}</tbody></table></div></section>
+<section class="panel"><div class="section-head"><div><div class="eyebrow">PEDIDOS FINANCEIROS</div><h2>Levantamentos</h2></div></div><div class="table-scroll"><table><thead><tr><th>Parceiro</th><th>Data</th><th>Valor</th><th>Estado / ação</th></tr></thead><tbody>{% for x in payouts %}<tr><td>{{ x.partner.name }}</td><td>{{ x.requested_at.strftime('%d/%m/%Y') }}</td><td class="money">{{ '{:,.0f}'.format(x.amount).replace(',', ' ') }} Kz</td><td>{% if x.status == 'requested' %}<div class="actions"><form method="post" action="{{ url_for('update_payout', payout_id=x.id) }}">{{ csrf_token() }}<input type="hidden" name="action" value="paid"><button class="mini-button approve">Marcar pago</button></form><form method="post" action="{{ url_for('update_payout', payout_id=x.id) }}">{{ csrf_token() }}<input type="hidden" name="action" value="reject"><button class="mini-button reject">Rejeitar</button></form></div>{% else %}<span class="tag {{ x.status }}">{{ {'paid':'Pago','rejected':'Rejeitado'}.get(x.status,x.status) }}</span>{% endif %}</td></tr>{% else %}<tr><td colspan="4" class="empty">Ainda não há pedidos de levantamento.</td></tr>{% endfor %}</tbody></table></div></section>
+<section class="panel"><div class="eyebrow">CLIENTES REGISTADOS</div><h2>Últimos registos</h2><div class="table-scroll"><table><thead><tr><th>Cliente</th><th>Parceiro</th><th>Referência</th><th>Valor</th><th>Comissão</th></tr></thead><tbody>{% for c in clients %}<tr><td>{{ c.client_name }}</td><td>{{ c.partner.name }}</td><td>{{ c.reference }}</td><td>{{ '{:,.0f}'.format(c.amount).replace(',', ' ') }} Kz</td><td class="money">{{ '{:,.0f}'.format(c.commission).replace(',', ' ') }} Kz</td></tr>{% else %}<tr><td colspan="5" class="empty">Sem clientes registados.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}
+""",
+    'owner_login.html': r"""{% extends 'base.html' %}{% block title %}Manutenção · Mukanda{% endblock %}{% block content %}
+<section class="form-wrap"><div class="eyebrow">ÁREA RESERVADA</div><h1>Manutenção do sistema</h1><p class="muted">Acesso exclusivo ao responsável do Mukanda. Não aceda sem autorização.</p>
+<form method="post" action="{{ url_for('owner_auth') }}" class="panel form-panel">{{ csrf_token() }}<label>Código do proprietário<input name="owner_code" type="password" required autocomplete="current-password"></label><button class="button dark full">Aceder à manutenção</button></form></section>
+{% endblock %}
+""",
+    'register.html': r"""{% extends 'base.html' %}{% block title %}Criar conta · Mukanda{% endblock %}{% block content %}
+<section class="form-wrap"><div class="eyebrow">NOVO PARCEIRO</div><h1>Solicitar uma conta</h1><p class="muted">Só precisamos do nome da conta. O nome da empresa é opcional. O acesso será ativado depois da aprovação.</p>
+<form method="post" class="panel form-panel">{{ csrf_token() }}<label>Nome da conta<input name="name" maxlength="80" required placeholder="Ex.: João Silva"></label><label>Nome da empresa <span class="optional">(opcional)</span><input name="company" maxlength="120" placeholder="Ex.: Agência Exemplo"></label><button class="button primary full">Enviar pedido</button></form><p class="form-foot">Já tens conta? <a href="{{ url_for('login') }}">Entrar</a></p></section>
+{% endblock %}
+""",
+}
+STYLE_CSS = r""":root{--ink:#171717;--red:#b51d2a;--cream:#f5f2ec;--paper:#fff;--muted:#77736d;--line:#e8e3dc;--green:#247a52;--shadow:0 12px 32px rgba(30,24,18,.06)}*{box-sizing:border-box}body{margin:0;background:var(--cream);color:var(--ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:15px;line-height:1.5}.topbar{height:72px;background:#151515;color:#fff;display:flex;align-items:center;padding:0 max(22px,calc((100% - 1120px)/2));gap:28px;position:relative}.brand{display:flex;align-items:center;gap:10px;color:#fff;text-decoration:none;font-weight:850;letter-spacing:.12em;font-size:16px}.brand-mark{display:grid;place-items:center;width:34px;height:34px;background:var(--red);border-radius:9px;font-size:20px;letter-spacing:0}.topbar nav{margin-left:auto;display:flex;gap:20px;align-items:center}.topbar nav a{color:#e8e5e1;text-decoration:none;font-size:13px}.topbar nav .nav-cta{background:var(--red);padding:9px 14px;border-radius:7px;color:white}.maintenance{position:absolute;top:0;right:12px;transform:translateY(-1px);font-size:9px;color:#8e8983;text-decoration:none;letter-spacing:.04em}.container{max-width:1120px;margin:0 auto;padding:44px 22px 70px;min-height:calc(100vh - 130px)}footer{text-align:center;color:#918b82;padding:22px;font-size:12px;border-top:1px solid var(--line)}h1,h2,h3,p{margin-top:0}h1{font-size:clamp(34px,5vw,54px);line-height:1.05;letter-spacing:-.045em;margin-bottom:14px}h1 em{font-style:normal;color:var(--red)}h2{font-size:23px;letter-spacing:-.025em;margin-bottom:12px}h3{font-size:17px;margin-bottom:6px}.hero{padding:65px 7%;background:#171717;color:white;border-radius:18px;position:relative;overflow:hidden}.hero:after{content:"M";position:absolute;right:4%;bottom:-105px;font-size:340px;line-height:1;color:rgba(255,255,255,.035);font-weight:900;pointer-events:none}.hero p{max-width:570px;color:#c5c0b9;font-size:16px}.eyebrow{font-size:10px;letter-spacing:.17em;font-weight:800;color:var(--red);margin-bottom:12px}.hero .eyebrow{color:#e17a81}.hero-actions{display:flex;gap:10px;flex-wrap:wrap;margin:27px 0 20px}.button{display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:8px;padding:12px 18px;font-weight:750;text-decoration:none;cursor:pointer;font-size:13px;min-height:43px}.button:disabled{opacity:.42;cursor:not-allowed}.primary{background:var(--red);color:#fff}.dark{background:#171717;color:#fff}.ghost{border:1px solid #55514d;color:white;background:transparent}.full{width:100%}.hero-note{font-size:12px;color:#b8b3ac}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#60bd88;margin-right:7px}.feature-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:20px 0}.feature,.panel,.stat{background:var(--paper);border:1px solid var(--line);border-radius:13px;box-shadow:var(--shadow)}.feature{padding:22px}.feature p{color:var(--muted);font-size:13px;margin:0}.feature-icon{display:grid;place-items:center;width:34px;height:34px;border-radius:9px;background:#f9e9ea;color:var(--red);font-size:19px;margin-bottom:16px}.notice{padding:16px 18px;background:#eee8df;border-radius:10px;color:#5f574e;font-size:13px}.form-wrap{max-width:500px;margin:35px auto}.form-wrap h1{font-size:39px}.muted{color:var(--muted)}.panel{padding:23px;margin:17px 0}.form-panel{padding:24px}.form-panel label,.form-grid label{display:block;font-size:12px;font-weight:750;margin-bottom:16px}.optional{font-weight:400;color:var(--muted)}input,select{width:100%;margin-top:7px;border:1px solid #ddd7ce;border-radius:8px;padding:12px 13px;background:#fff;color:var(--ink);font:inherit;font-size:14px;min-width:0}input:focus,select:focus{outline:2px solid #e9b6ba;border-color:var(--red)}.form-foot{text-align:center;font-size:13px;color:var(--muted)}a{color:var(--red)}.messages{margin-bottom:16px}.alert{padding:12px 15px;border-radius:9px;font-size:13px;margin-bottom:8px}.alert.success{background:#e6f3eb;color:#1d6845}.alert.error{background:#fae9e9;color:#8f2028}.page-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;gap:15px}.page-head h1{font-size:37px;margin-bottom:7px}.page-head p{margin:0}.status-pill,.tag{display:inline-flex;border-radius:30px;padding:6px 11px;background:#e5f3e9;color:#237449;font-size:11px;font-weight:800}.dark-pill{background:#222;color:#fff}.stats-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.stat{padding:18px}.stat>span{display:block;color:var(--muted);font-size:12px;margin-bottom:8px}.stat strong{display:block;font-size:27px;letter-spacing:-.04em;line-height:1.2}.stat strong small{font-size:12px;font-weight:650;letter-spacing:0}.stat>small{display:block;color:var(--muted);font-size:11px;margin-top:7px}.stat.highlight{border-color:#e7b8bc;background:#fffafa}.progress-panel{padding:25px}.split,.section-head{display:flex;align-items:center;justify-content:space-between;gap:15px}.split h2{font-size:28px;margin:0}.split h2 span{font-size:15px;color:var(--muted);font-weight:500}.progress-percent{font-weight:850;color:var(--red)}.progress{height:9px;background:#eee9e2;border-radius:20px;overflow:hidden;margin:18px 0 10px}.progress span{height:100%;display:block;background:var(--red);border-radius:20px}.inline-note{margin-left:12px}.link-panel{display:grid;grid-template-columns:1fr;gap:10px}.copyline{display:flex;gap:9px}.copyline input{margin:0;background:#f8f6f2;font-size:12px}.copyline button{white-space:nowrap}.section-head{margin-bottom:14px}.section-head h2{margin:0}.count{font-size:11px;color:var(--muted)}.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:12px}th{text-align:left;color:#8b857d;font-size:10px;letter-spacing:.08em;text-transform:uppercase;padding:12px 10px;border-bottom:1px solid var(--line)}td{padding:13px 10px;border-bottom:1px solid #f0ede8}tbody tr:last-child td{border-bottom:0}.money{font-weight:800;color:#236e4a}.empty{text-align:center;color:var(--muted);padding:25px}.tag.requested{background:#fff0d9;color:#8b5a12}.tag.rejected{background:#f9e5e5;color:#9a3030}.inline-form{display:flex;gap:10px}.inline-form input{margin:0}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.form-grid label{margin-bottom:12px}.form-end{grid-column:1/-1}.actions{display:flex;gap:6px;align-items:center}.actions form{margin:0}.mini-button{border:1px solid #ded8cf;background:#fff;border-radius:6px;padding:7px 9px;font-size:11px;font-weight:750;cursor:pointer}.mini-button.approve{background:#e8f4ec;color:#216c45;border-color:#d2e8d8}.mini-button.reject{background:#fbebeb;color:#9a3030;border-color:#f0d4d4}.subline{display:block;color:var(--muted);font-size:10px;margin-top:3px}.credential-box{padding:18px;background:#fff7e8;border:1px solid #efd8ad;border-radius:11px;margin:16px 0}.credential-box p{margin:8px 0}.credential-box small{color:#7c6b4f}.secret-code{font-size:15px;background:#fff;padding:6px 9px;border-radius:5px;user-select:all;word-break:break-all}.credential-box code{background:#fff;padding:3px 6px;border-radius:4px}.notice code{font-size:12px}@media(max-width:760px){.topbar{padding:0 15px;height:64px;gap:10px}.topbar nav{gap:11px}.topbar nav a{font-size:12px}.maintenance{right:5px;font-size:8px}.container{padding:26px 14px 48px}.hero{padding:42px 24px}.feature-grid{grid-template-columns:1fr}.stats-grid{grid-template-columns:repeat(2,1fr)}.stat{padding:15px}.stat strong{font-size:22px}.panel{padding:17px}.page-head h1{font-size:31px}.form-grid{grid-template-columns:1fr}.form-end{grid-column:auto}.inline-form{flex-direction:column}.copyline{flex-direction:column}.copyline button{width:100%}.inline-note{display:block;margin:8px 0 0}.split h2{font-size:23px}}
+"""
+
+app = Flask(__name__, static_folder=None)
+app.jinja_loader = DictLoader(TEMPLATES)
+# O Render usa um proxy: sem isto os links dos parceiros saem com http://
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 raw_db = os.environ.get('DATABASE_URL', '').strip()
 if not raw_db:
     raise RuntimeError('Configure DATABASE_URL no Render com a ligação PostgreSQL persistente.')
@@ -44,8 +124,11 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_SECURE'] = os.environ.get('COOKIE_SECURE', 'true').lower() == 'true'
 app.config['PERMANENT_SESSION_LIFETIME'] = 60 * 60 * 24 * 14
 
+# A base de dados gratuita adormece: testa a ligação antes de a usar.
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True, 'pool_recycle': 280}
+
 db = SQLAlchemy(app)
-CSRFProtect(app)
+csrf = CSRFProtect(app)
 
 class Setting(db.Model):
     __tablename__ = 'portal_settings'
@@ -369,6 +452,7 @@ def reset_partner_code(partner_id):
     return redirect(url_for('owner_dashboard'))
 
 @app.route('/api/pagamento-confirmado', methods=['POST'])
+@csrf.exempt
 def api_confirmed_payment():
     # Server-to-server endpoint: call only after the Mukanda payment is manually confirmed.
     expected = os.environ.get('OWNER_CODE', '')
@@ -398,6 +482,21 @@ def health():
         return {'status': 'ok', 'database': 'connected'}
     except Exception:
         return {'status': 'error', 'database': 'unavailable'}, 503
+
+@app.route('/static/<path:filename>', endpoint='static')
+def static_file(filename):
+    if filename != 'style.css':
+        abort(404)
+    return Response(STYLE_CSS, mimetype='text/css')
+
+@app.route('/favicon.ico')
+def favicon():
+    return '', 204
+
+@app.errorhandler(CSRFError)
+def csrf_expired(_):
+    flash('A página esteve aberta muito tempo. Tente novamente.', 'error')
+    return redirect(request.path if request.url_rule and 'GET' in request.url_rule.methods else url_for('home'))
 
 @app.errorhandler(404)
 def not_found(_):

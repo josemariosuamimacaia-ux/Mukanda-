@@ -1,0 +1,15 @@
+{% extends 'base.html' %}{% block title %}Mukanda · Portal de parceiros{% endblock %}{% block content %}
+<section class="hero">
+  <div class="eyebrow">PROGRAMA DE PARCEIROS</div>
+  <h1>Partilhe o Mukanda.<br><em>Acumule ganhos.</em></h1>
+  <p>Divulgue o Mukanda através do seu link individual, acompanhe os clientes confirmados e consulte as suas comissões num só lugar.</p>
+  <div class="hero-actions"><a class="button primary" href="{{ url_for('register') }}">Quero participar</a><a class="button ghost" href="{{ url_for('login') }}">Já tenho conta</a></div>
+  <div class="hero-note"><span class="dot"></span> Contas sujeitas a aprovação do Mukanda</div>
+</section>
+<section class="feature-grid">
+  <article class="feature"><span class="feature-icon">↗</span><h3>Link individual</h3><p>Receba um endereço próprio para divulgar o Mukanda.</p></article>
+  <article class="feature"><span class="feature-icon">▤</span><h3>Painel pessoal</h3><p>Consulte os clientes e as comissões associadas à sua conta.</p></article>
+  <article class="feature"><span class="feature-icon">₭</span><h3>Ganhos acumulados</h3><p>A meta continua de mês para mês. Os resultados não desaparecem no fim do mês.</p></article>
+</section>
+<div class="notice"><strong>Como funciona:</strong> solicita uma conta, aguarda aprovação e recebe um código privado de acesso. O nome da conta não é suficiente para entrar.</div>
+{% endblock %}

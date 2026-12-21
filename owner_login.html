@@ -1,0 +1,4 @@
+{% extends 'base.html' %}{% block title %}Manutenção · Mukanda{% endblock %}{% block content %}
+<section class="form-wrap"><div class="eyebrow">ÁREA RESERVADA</div><h1>Manutenção do sistema</h1><p class="muted">Acesso exclusivo ao responsável do Mukanda. Não aceda sem autorização.</p>
+<form method="post" action="{{ url_for('owner_auth') }}" class="panel form-panel">{{ csrf_token() }}<label>Código do proprietário<input name="owner_code" type="password" required autocomplete="current-password"></label><button class="button dark full">Aceder à manutenção</button></form></section>
+{% endblock %}

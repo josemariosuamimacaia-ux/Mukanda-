@@ -1,0 +1,4 @@
+{% extends 'base.html' %}{% block title %}Entrar · Mukanda{% endblock %}{% block content %}
+<section class="form-wrap"><div class="eyebrow">ÁREA DO PARCEIRO</div><h1>Bem-vindo de volta.</h1><p class="muted">Entra com o nome da tua conta e o código privado que recebeste após a aprovação.</p>
+<form method="post" class="panel form-panel">{{ csrf_token() }}<label>Nome da conta<input name="name" maxlength="80" required autocomplete="username"></label><label>Código privado<input name="access_code" required autocomplete="current-password" type="password"></label><button class="button primary full">Entrar no painel</button></form><p class="form-foot">Ainda não tens conta? <a href="{{ url_for('register') }}">Solicitar acesso</a></p></section>
+{% endblock %}

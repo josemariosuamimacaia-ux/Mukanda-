@@ -1,0 +1,4 @@
+{% extends 'base.html' %}{% block title %}Criar conta · Mukanda{% endblock %}{% block content %}
+<section class="form-wrap"><div class="eyebrow">NOVO PARCEIRO</div><h1>Solicitar uma conta</h1><p class="muted">Só precisamos do nome da conta. O nome da empresa é opcional. O acesso será ativado depois da aprovação.</p>
+<form method="post" class="panel form-panel">{{ csrf_token() }}<label>Nome da conta<input name="name" maxlength="80" required placeholder="Ex.: João Silva"></label><label>Nome da empresa <span class="optional">(opcional)</span><input name="company" maxlength="120" placeholder="Ex.: Agência Exemplo"></label><button class="button primary full">Enviar pedido</button></form><p class="form-foot">Já tens conta? <a href="{{ url_for('login') }}">Entrar</a></p></section>
+{% endblock %}

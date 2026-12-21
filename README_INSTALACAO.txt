@@ -30,6 +30,7 @@ ANTES DE PUBLICAR
 
 BASE DE DADOS
 -------------
+O projeto usa o driver psycopg2-binary para PostgreSQL, instalado pelo requirements.txt.
 A aplicação cria as tabelas automaticamente na primeira execução. DATABASE_URL deve apontar para PostgreSQL persistente. Não uses armazenamento temporário do servidor como base de dados.
 
 COMO FUNCIONAM OS LINKS

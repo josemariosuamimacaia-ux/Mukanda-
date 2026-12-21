@@ -16,7 +16,7 @@ if not raw_db:
 if raw_db.startswith('postgres://'):
     raw_db = raw_db.replace('postgres://', 'postgresql://', 1)
 if raw_db.startswith('postgresql://'):
-    raw_db = raw_db.replace('postgresql://', 'postgresql+psycopg://', 1)
+    raw_db = raw_db.replace('postgresql://', 'postgresql+psycopg2://', 1)
 app.config['SQLALCHEMY_DATABASE_URI'] = raw_db
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 # Keep sessions stable across restarts without exposing a separate third Render variable.

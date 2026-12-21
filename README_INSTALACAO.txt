@@ -60,3 +60,14 @@ TESTE DE FUNCIONAMENTO
 IMPORTANTE
 ----------
 O portal está preparado para a gestão e registo manual de clientes e comissões. Não afirmes aos parceiros que os clientes e pagamentos já sincronizam automaticamente com o Mukanda principal até essa integração de eventos estar implementada e testada.
+
+
+CORRECAO DE ESTRUTURA DOS TEMPLATES
+---------------------------------
+Esta versao procura a pasta templates tanto na raiz do servico como dentro
+de uma pasta mukanda_portal_parceiros. Ainda assim, a forma recomendada e
+colocar app.py, requirements.txt, render.yaml, static/ e templates/ diretamente
+na raiz do repositorio GitHub (nao dentro de uma pasta adicional).
+
+No GitHub, confirme que existe: templates/home.html e templates/error.html.
+Depois de substituir os ficheiros, faca um novo deploy no Render.

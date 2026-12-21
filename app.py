@@ -9,7 +9,20 @@ from flask_wtf.csrf import CSRFProtect
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import func, text as sql_text
 
-app = Flask(__name__)
+# Resolve templates/static both when files are at repository root and when the
+# project folder was uploaded as a nested directory in GitHub.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TEMPLATE_CANDIDATES = [
+    os.path.join(BASE_DIR, 'templates'),
+    os.path.join(BASE_DIR, 'mukanda_portal_parceiros', 'templates'),
+]
+STATIC_CANDIDATES = [
+    os.path.join(BASE_DIR, 'static'),
+    os.path.join(BASE_DIR, 'mukanda_portal_parceiros', 'static'),
+]
+TEMPLATE_DIR = next((p for p in TEMPLATE_CANDIDATES if os.path.isdir(p)), TEMPLATE_CANDIDATES[0])
+STATIC_DIR = next((p for p in STATIC_CANDIDATES if os.path.isdir(p)), STATIC_CANDIDATES[0])
+app = Flask(__name__, template_folder=TEMPLATE_DIR, static_folder=STATIC_DIR)
 raw_db = os.environ.get('DATABASE_URL', '').strip()
 if not raw_db:
     raise RuntimeError('Configure DATABASE_URL no Render com a ligação PostgreSQL persistente.')
